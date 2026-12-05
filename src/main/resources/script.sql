@@ -558,7 +558,10 @@ WHERE active
   AND outstanding_balance > 0
 ORDER BY outstanding_balance DESC;
 
--- Sales breakdown for today (excludes canceled sales)
+-- Sales breakdown for today (excludes canceled sales).
+-- "Today" is the America/Mexico_City day, never the session TimeZone (pgjdbc sends the JVM's,
+-- UTC in the container, which made the day roll over at 18:00 local). The half-open created_at
+-- range keeps idx_sales_completed usable.
 CREATE OR REPLACE VIEW v_sales_today AS
 SELECT store_id,
        COUNT(*)             AS tickets,
@@ -566,7 +569,9 @@ SELECT store_id,
        SUM(amount_paid)     AS day_collected,
        SUM(amount_credited) AS day_on_credit
 FROM sales
-WHERE created_at::date = CURRENT_DATE
+WHERE created_at >= (date_trunc('day', now() AT TIME ZONE 'America/Mexico_City') AT TIME ZONE 'America/Mexico_City')
+  AND created_at < ((date_trunc('day', now() AT TIME ZONE 'America/Mexico_City') + INTERVAL '1 day')
+                    AT TIME ZONE 'America/Mexico_City')
   AND status = 'COMPLETED'
 GROUP BY store_id;
 

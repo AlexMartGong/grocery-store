@@ -53,7 +53,7 @@ One aggregate per module, all under `com.amx.grocerystore.<module>.domain`:
 | `cash` | `CashRegisterShift` |
 | `notifications` | `Notification` |
 | `audit` | `AuditLog` |
-| `dashboard` | `SalesTodayView`, `ProductToRestockView` (read-only `@Immutable` views — no aggregate) |
+| `dashboard` | `SalesTodayView`, `ProductToRestockView` (read-only `@Immutable` views — no aggregate; weekly/monthly sales read `sales` via `SaleRepository`) |
 
 ### Auth Architecture
 
@@ -158,6 +158,8 @@ Error DTO: `core.web.dto.ErrorResponse` record (`error`, `message`, `fields`). F
 | `AccessDeniedException` | 403 | `forbidden` |
 | `AuthenticationException` (rest) | 401 | `unauthenticated` |
 | `MethodArgumentNotValidException` | 400 | `validation_failed` + `fields` |
+| `HandlerMethodValidationException` | 400 | `validation_failed` + `fields` (param name → constraint message, e.g. `@Max(12) Integer month`). Only raised when the controller has **no class-level `@Validated`** — with it, constraints run through AOP and throw `ConstraintViolationException`, which is unhandled → 500 (verified; `ProductController` still has this problem on blank `barcode`) |
+| `MethodArgumentTypeMismatchException` | 400 | `validation_failed` + `fields` = `{<param>: "invalid value"}` (unparseable date/number/UUID/enum request param or path variable) |
 | `NotFoundException` | 404 | from `ex.getCode()` (e.g. `store_not_found`, `user_not_found`, `product_not_found`, `customer_not_found`, `open_shift_not_found`, `sale_not_found`, `station_not_found`, `subscription_not_found`, `plan_not_found`) |
 | `DuplicateResourceException` | 409 | from `ex.getCode()` (e.g. `store_code_taken`, `username_taken`, `store_owner_exists`, `barcode_taken`) |
 | `InvalidResourceStateException` | 409 | from `ex.getCode()` (e.g. `store_not_active`, `role_not_allowed`, `reason_not_allowed`, `customer_required`, `credit_limit_exceeded`, `invalid_mixed_payment`, `shift_already_open`, `shift_not_open`, `sale_already_canceled`, `station_limit_exceeded`, `insufficient_stock`) — **body also carries `message`** = `ex.getMessage()` (the only handler that does; e.g. `insufficient_stock` names the product for the cashier) |
@@ -344,7 +346,8 @@ paginated read of one product's movement ledger, tenant-scoped via `SecurityUtil
 (deliberate — simple list, unlike stores/products/customers). `productId` is a required `@RequestParam` (missing → 400).
 Store scoping makes a foreign-store `productId` return an empty page (never 404 — never probes existence).
 
-**Dashboard analytics (`dashboard` module):** read-only metrics over existing PostgreSQL views — no aggregate, no writes.
+**Dashboard analytics (`dashboard` module):** read-only metrics — no aggregate, no writes — over existing PostgreSQL
+views plus, for the weekly/monthly sales endpoints, a native aggregate over `sales`.
 View entities in `dashboard.domain` map the views one-to-one: `SalesTodayView` (`v_sales_today`, `@Id storeId`) and
 `ProductToRestockView` (`v_products_to_restock`, `@Id productId`). Both are `@Entity @Immutable @Table(name = "v_…")` +
 Lombok `@Getter @NoArgsConstructor` only — Hibernate `@Immutable` disables dirty-checking on never-written rows (the
@@ -354,12 +357,37 @@ minimal `org.springframework.data.repository.Repository` (read-only surface, not
 `SalesTodayViewRepository.findById(UUID storeId)` → `Optional`, `ProductToRestockViewRepository.findByStoreId(UUID
 storeId, Pageable)` → `Page`. `DashboardService` is `@Transactional(readOnly = true)`, tenant-scoped via
 `SecurityUtils.currentStoreId()` (never trust client `storeId`).
+Weekly/monthly sales use the cross-module `SaleRepository.findCompletedDailyTotals(storeId, from, to)`
+(`sales.infrastructure`, same precedent as `CashShiftService` → `sumCashInflow`) — the **first `nativeQuery`** in the
+codebase, because JPQL has no `AT TIME ZONE`. It groups `COMPLETED` sales by
+`CAST(created_at AT TIME ZONE 'America/Mexico_City' AS date)` over a half-open `[from, to)` `created_at` range and
+returns the `DailySalesTotals` interface projection (`day` `LocalDate`, `tickets` `Long`, `collected`/`credited`
+`BigDecimal` — verified on PostgreSQL 16). Zone and status are SQL **literals**: a bound `:zone` used in SELECT and
+GROUP BY becomes two `$n` and PostgreSQL rejects the GROUP BY; the literal status + bare `created_at` range keep
+`idx_sales_completed` usable (EXPLAIN-verified).
+**Business time zone:** every dashboard day boundary is `America/Mexico_City` — `DashboardService.STORE_ZONE` in Java,
+the same literal in `findCompletedDailyTotals` and in `v_sales_today` (keep the three in sync). Never
+`ZoneId.systemDefault()`, `CURRENT_DATE` or `::date`: they follow the JVM/session zone, which is UTC in the container
+(`SaleService.list` still uses `systemDefault()` for its date filters — known, not yet fixed).
 `GET /api/v1/dashboard/sales-today` (`DashboardController`, `OWNER`) → `SalesTodayResponse` (`tickets`, `dayTotal`,
 `dayCollected`, `dayOnCredit`); when no view row exists (start of day, no completed sales) it returns
 `SalesTodayResponse.empty()` (`0` + `BigDecimal.ZERO`) — **never 404 or an exception**.
 `GET /api/v1/dashboard/products-to-restock` (`OWNER`, `@PageableDefault`) → `PageResponse<ProductToRestockResponse>`
-(`productId`, `name`, `currentStock`, `minimumStock`; view orders by `current_stock`). View entities never exposed —
-records only.
+(`productId`, `name`, `currentStock`, `minimumStock`; view orders by `current_stock`).
+`GET /api/v1/dashboard/sales-weekly?date={YYYY-MM-DD}` (`OWNER`) → `SalesWeeklyResponse` (`startDate`, `endDate`,
+`totalCollected`, `totalOnCredit`, `totalTickets`, `days`): Monday–Sunday week containing `date` (optional; default
+today in `America/Mexico_City`); `days` is **always 7** `Day` entries (`date`, `collected`, `onCredit`, `tickets`)
+Monday→Sunday, zero-filled (`0.00`/`0`). `collected` = Σ `amount_paid`, `onCredit` = Σ `amount_credited`, `COMPLETED`
+sales only, no `customer_payments`. Malformed `date` → 400 `validation_failed`. Never 404.
+`GET /api/v1/dashboard/sales-monthly?year={yyyy}&month={1-12}` (`OWNER`) → `SalesMonthlyResponse` (`year`, `month`,
+`startDate`, `endDate`, `totalCollected`, `totalOnCredit`, `totalTickets`): whole-month totals, no daily breakdown;
+each missing param defaults to the current one in `America/Mexico_City`. `@Min(2000) @Max(2100) year`,
+`@Min(1) @Max(12) month` (out of range or malformed → 400 `validation_failed`); zeros when there are no sales, never 404.
+Service: `getSalesWeekly` builds the week from `previousOrSame(MONDAY)` and queries `[monday, monday+7)` as start-of-day
+instants in `STORE_ZONE`; `getSalesMonthly` queries `[1st, 1st of next month)` and sums the daily rows. Zeros are
+`BigDecimal.ZERO.setScale(2)` (serialized `0.00`; `SalesTodayResponse.empty()` still returns `0`). `DashboardController`
+has **no class-level `@Validated`** so `@Min`/`@Max` answer 400, not 500. DTOs are camelCase (no `@JsonProperty`),
+unlike the snake_case DTOs of other modules. View entities never exposed — records only.
 
 **Cash register shift endpoints:** `POST /api/v1/cash/shifts/open` (`OWNER`/`CASHIER`) — opens a shift via
 `OpenShiftRequest` (`opening_balance` `@PositiveOrZero`). Returns 201 + `CashShiftResponse`. Fails with 409
@@ -624,8 +652,8 @@ it. Verified end-to-end: legacy schema → migration → `ddl-auto=validate` boo
 2026-11-01-refresh-tokens.sql`. Idempotent (`IF NOT EXISTS`) + transactional. Verified: legacy schema → migration ×2 →
 `ddl-auto=validate` boots clean, and the resulting table is identical to a fresh `script.sql`. **Rollout:** follow the
 official order in Deployment & CI → *Refresh-token rollout*. Note: the `2026-08-10`/`2026-08-11` migration files
-referenced in the Subscriptions section were never committed; `migrations/` holds the refresh-token and atomic-stock
-files only.
+referenced in the Subscriptions section were never committed; `migrations/` holds the refresh-token, atomic-stock
+and `v_sales_today` time-zone files only.
 
 **Live-DB migration (atomic sale-item stock):** `src/main/resources/migrations/2026-11-06-atomic-sale-item-stock.sql`
 replaces `fn_apply_sale_item` with the row-locking, relative-decrement version (see Sales endpoint). Function body
@@ -635,6 +663,16 @@ postgres -d grocerystore -v ON_ERROR_STOP=1 < 2026-11-06-atomic-sale-item-stock.
 REPLACE`) + transactional. Verified on PostgreSQL 16: old function reproduces the lost update → migration ×2 →
 concurrent 10 − 3 − 3 = 4 (ledger matches) and the last-units race rejects the second sale with `chk_positive_stock`;
 resulting `pg_get_functiondef` identical to a fresh `script.sql`.
+
+**Live-DB migration (`v_sales_today` time zone):** `src/main/resources/migrations/2026-12-05-sales-today-timezone.sql`
+replaces `v_sales_today`, whose `created_at::date = CURRENT_DATE` used the session `TimeZone` — pgjdbc sends the JVM
+default, UTC in the container — so "today" rolled over at 18:00 Mexico City time. The new body filters a half-open
+`created_at` range over the `America/Mexico_City` day (also lets `idx_sales_completed` range-scan). View body only —
+same columns/types, so `ddl-auto=validate` is unaffected and it can be applied **before or after any deploy**. Same
+`scp` + `docker exec -i ventacore-db psql -U postgres -d grocerystore -v ON_ERROR_STOP=1 <
+2026-12-05-sales-today-timezone.sql`. Idempotent (`CREATE OR REPLACE`) + transactional. Verified on PostgreSQL 16 with
+a UTC session: old view counted yesterday's 20:00 sale and missed today's 23:59 one; after the migration ×2 the result
+is correct under UTC, Mexico City and Tokyo sessions; `pg_get_viewdef` identical to a fresh `script.sql`.
 
 ### Audit Module
 
