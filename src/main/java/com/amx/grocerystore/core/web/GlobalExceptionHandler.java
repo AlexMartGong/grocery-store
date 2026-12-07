@@ -17,6 +17,8 @@ import org.springframework.security.core.AuthenticationException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
 import java.util.HashMap;
@@ -72,6 +74,24 @@ public class GlobalExceptionHandler {
                 .forEach(fe -> fields.put(fe.getField(), fe.getDefaultMessage()));
         return ResponseEntity.badRequest()
                 .body(ErrorResponse.validation(fields));
+    }
+
+    /** Constraint on a {@code @RequestParam}/{@code @PathVariable} (e.g. {@code @Max(12) Integer month}). */
+    @ExceptionHandler(HandlerMethodValidationException.class)
+    public ResponseEntity<ErrorResponse> handleMethodValidation(HandlerMethodValidationException ex) {
+        Map<String, String> fields = new HashMap<>();
+        ex.getParameterValidationResults().forEach(result -> result.getResolvableErrors()
+                .forEach(error -> fields.put(result.getMethodParameter().getParameterName(),
+                        error.getDefaultMessage())));
+        return ResponseEntity.badRequest()
+                .body(ErrorResponse.validation(fields));
+    }
+
+    /** Unparseable request parameter / path variable (bad date, number, UUID or enum). */
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<ErrorResponse> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
+        return ResponseEntity.badRequest()
+                .body(ErrorResponse.validation(Map.of(ex.getName(), "invalid value")));
     }
 
     @ExceptionHandler(NotFoundException.class)

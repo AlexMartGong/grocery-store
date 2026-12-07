@@ -10,6 +10,7 @@ import org.springframework.data.repository.query.Param;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -47,4 +48,27 @@ public interface SaleRepository extends JpaRepository<Sale, UUID> {
               AND s.status = com.amx.grocerystore.sales.domain.SaleStatus.COMPLETED
             """)
     BigDecimal sumCashInflow(@Param("storeId") UUID storeId, @Param("openedAt") OffsetDateTime openedAt);
+
+    /**
+     * COMPLETED-sale totals per local day in {@code [from, to)}. Native because JPQL has no
+     * {@code AT TIME ZONE}. The zone literal must match {@code DashboardService.STORE_ZONE} (a bound
+     * {@code :zone} used twice would become two different {@code $n} and break the GROUP BY), and the
+     * status literal plus the bare {@code created_at} range keep {@code idx_sales_completed} usable.
+     */
+    @Query(value = """
+            SELECT CAST(created_at AT TIME ZONE 'America/Mexico_City' AS date) AS day,
+                   COUNT(*)             AS tickets,
+                   SUM(amount_paid)     AS collected,
+                   SUM(amount_credited) AS credited
+            FROM sales
+            WHERE store_id = :storeId
+              AND status = 'COMPLETED'
+              AND created_at >= :from
+              AND created_at < :to
+            GROUP BY 1
+            ORDER BY 1
+            """, nativeQuery = true)
+    List<DailySalesTotals> findCompletedDailyTotals(@Param("storeId") UUID storeId,
+                                                    @Param("from") OffsetDateTime from,
+                                                    @Param("to") OffsetDateTime to);
 }
