@@ -51,6 +51,7 @@ One aggregate per module, all under `com.amx.grocerystore.<module>.domain`:
 | `sales` | `Sale`, `SaleItem`, `SaleCancellation` |
 | `inventory` | `InventoryMovement` |
 | `cash` | `CashRegisterShift` |
+| `finances` | `FinancialMovement` (restocks, expenses, capital injections — see Finances Module) |
 | `notifications` | `Notification` |
 | `audit` | `AuditLog` |
 | `dashboard` | `SalesTodayView`, `ProductToRestockView` (read-only `@Immutable` views — no aggregate; weekly/monthly sales read `sales` via `SaleRepository`) |
@@ -160,9 +161,9 @@ Error DTO: `core.web.dto.ErrorResponse` record (`error`, `message`, `fields`). F
 | `MethodArgumentNotValidException` | 400 | `validation_failed` + `fields` |
 | `HandlerMethodValidationException` | 400 | `validation_failed` + `fields` (param name → constraint message, e.g. `@Max(12) Integer month`). Only raised when the controller has **no class-level `@Validated`** — with it, constraints run through AOP and throw `ConstraintViolationException`, which is unhandled → 500 (verified; `ProductController` still has this problem on blank `barcode`) |
 | `MethodArgumentTypeMismatchException` | 400 | `validation_failed` + `fields` = `{<param>: "invalid value"}` (unparseable date/number/UUID/enum request param or path variable) |
-| `NotFoundException` | 404 | from `ex.getCode()` (e.g. `store_not_found`, `user_not_found`, `product_not_found`, `customer_not_found`, `open_shift_not_found`, `sale_not_found`, `station_not_found`, `subscription_not_found`, `plan_not_found`) |
+| `NotFoundException` | 404 | from `ex.getCode()` (e.g. `store_not_found`, `user_not_found`, `product_not_found`, `customer_not_found`, `open_shift_not_found`, `sale_not_found`, `station_not_found`, `subscription_not_found`, `plan_not_found`, `financial_movement_not_found`) |
 | `DuplicateResourceException` | 409 | from `ex.getCode()` (e.g. `store_code_taken`, `username_taken`, `store_owner_exists`, `barcode_taken`) |
-| `InvalidResourceStateException` | 409 | from `ex.getCode()` (e.g. `store_not_active`, `role_not_allowed`, `reason_not_allowed`, `customer_required`, `credit_limit_exceeded`, `invalid_mixed_payment`, `shift_already_open`, `shift_not_open`, `sale_already_canceled`, `station_limit_exceeded`, `insufficient_stock`) — **body also carries `message`** = `ex.getMessage()` (the only handler that does; e.g. `insufficient_stock` names the product for the cashier) |
+| `InvalidResourceStateException` | 409 | from `ex.getCode()` (e.g. `store_not_active`, `role_not_allowed`, `reason_not_allowed`, `customer_required`, `credit_limit_exceeded`, `invalid_mixed_payment`, `shift_already_open`, `shift_not_open`, `sale_already_canceled`, `station_limit_exceeded`, `insufficient_stock`, `future_movement_date`, `past_date_cannot_affect_shift`, `shift_already_closed`, `invalid_date_range`) — **body also carries `message`** = `ex.getMessage()` (the only handler that does; e.g. `insufficient_stock` names the product for the cashier) |
 | `InvalidFileException` | 400 | from `ex.getCode()` (`file_required`, `image_type_not_allowed`, `image_too_large`) |
 | `MaxUploadSizeExceededException` | 400 | `image_too_large` (container multipart-limit backstop) |
 | `DataIntegrityViolationException` | 409 | `conflict` |
@@ -365,7 +366,7 @@ returns the `DailySalesTotals` interface projection (`day` `LocalDate`, `tickets
 `BigDecimal` — verified on PostgreSQL 16). Zone and status are SQL **literals**: a bound `:zone` used in SELECT and
 GROUP BY becomes two `$n` and PostgreSQL rejects the GROUP BY; the literal status + bare `created_at` range keep
 `idx_sales_completed` usable (EXPLAIN-verified).
-**Business time zone:** every dashboard day boundary is `America/Mexico_City` — `DashboardService.STORE_ZONE` in Java,
+**Business time zone:** every dashboard day boundary is `America/Mexico_City` — `DashboardService.STORE_ZONE` in Java (also used by `FinanceService`),
 the same literal in `findCompletedDailyTotals` and in `v_sales_today` (keep the three in sync). Never
 `ZoneId.systemDefault()`, `CURRENT_DATE` or `::date`: they follow the JVM/session zone, which is UTC in the container
 (`SaleService.list` still uses `systemDefault()` for its date filters — known, not yet fixed).
@@ -395,9 +396,9 @@ unlike the snake_case DTOs of other modules. View entities never exposed — rec
 `GET /api/v1/cash/shifts/current` (`OWNER`/`CASHIER`) — returns the active `OPEN` shift or 404 `open_shift_not_found`.
 `POST /api/v1/cash/shifts/current/close` (`OWNER`/`CASHIER`) — closes the active shift via `CloseShiftRequest`
 (`real_balance` `@PositiveOrZero`, optional `notes`). Returns 200 + `CashShiftResponse` with computed fields:
-`expected_balance = opening_balance + cashSales + cashPayments` (time-windowed from `opened_at` to close time),
+`expected_balance = opening_balance + cashSales + cashPayments + cashInflows - cashOutflows` (sales/payments time-windowed from `opened_at`),
 `difference = real_balance − expected_balance`. `cashSales` = Σ `amount_paid` for `CASH`/`MIXED` `COMPLETED` sales;
-`cashPayments` = Σ `customer_payments.amount`. DB never mutated directly — calculated in service, persisted on shift.
+`cashPayments` = Σ `customer_payments.amount`. DB never mutated directly — calculated in service, persisted on shift. Close locks the shift row first; `cashInflows`/`cashOutflows` are the shift's active `financial_movements` (capital injections / restocks + expenses), exposed as `cash_inflows`/`cash_outflows` on preview and close (`null` elsewhere).
 `GET /api/v1/cash/shifts` (`OWNER` only) — paginated audit history of all shifts for the store, ordered
 `opened_at DESC`. Wrapped in `PageResponse<CashShiftResponse>`.
 Cross-module: `SaleRepository.sumCashInflow(storeId, openedAt)` and new `CustomerPaymentRepository.sumPaymentsSince(storeId, openedAt)` provide the aggregation queries.
@@ -652,8 +653,8 @@ it. Verified end-to-end: legacy schema → migration → `ddl-auto=validate` boo
 2026-11-01-refresh-tokens.sql`. Idempotent (`IF NOT EXISTS`) + transactional. Verified: legacy schema → migration ×2 →
 `ddl-auto=validate` boots clean, and the resulting table is identical to a fresh `script.sql`. **Rollout:** follow the
 official order in Deployment & CI → *Refresh-token rollout*. Note: the `2026-08-10`/`2026-08-11` migration files
-referenced in the Subscriptions section were never committed; `migrations/` holds the refresh-token, atomic-stock
-and `v_sales_today` time-zone files only.
+referenced in the Subscriptions section were never committed; `migrations/` holds the refresh-token, atomic-stock,
+`v_sales_today` time-zone and financial-movements files only.
 
 **Live-DB migration (atomic sale-item stock):** `src/main/resources/migrations/2026-11-06-atomic-sale-item-stock.sql`
 replaces `fn_apply_sale_item` with the row-locking, relative-decrement version (see Sales endpoint). Function body
@@ -673,6 +674,20 @@ same columns/types, so `ddl-auto=validate` is unaffected and it can be applied *
 2026-12-05-sales-today-timezone.sql`. Idempotent (`CREATE OR REPLACE`) + transactional. Verified on PostgreSQL 16 with
 a UTC session: old view counted yesterday's 20:00 sale and missed today's 23:59 one; after the migration ×2 the result
 is correct under UTC, Mexico City and Tokyo sessions; `pg_get_viewdef` identical to a fresh `script.sql`.
+
+### Finances Module
+
+Money that leaves or enters the business outside sales: restocks, expenses, capital injections. `finances` module, one aggregate `FinancialMovement` (`finances.domain`, enum `FinancialMovementType`: `RESTOCK`/`EXPENSE`/`CAPITAL_INJECTION`), table `financial_movements` (`script.sql` MODULE 6). `storeId`/`userId`/`shiftId` are plain UUIDs. Every `/api/v1/finances` endpoint is **`OWNER`-only**, tenant-scoped, DTOs camelCase, no class-level `@Validated`.
+
+- **`POST /movements`** (201 + `Location`; there is no `GET /movements/{id}`) and **`PUT /movements/{id}`** (200) share `FinancialMovementRequest` (`type`, `concept` ≤120, `amount` ≥0.01, `movementDate?`, `affectsCashShift?`, `notes?`). Omitted `movementDate`/`affectsCashShift` mean today/`true` on create and "keep current" on update; `notes` is replaced. `concept` is trimmed and internal whitespace collapsed, case preserved. `createdAt` is `null` in the POST response (DB-owned).
+- **Date and drawer rules** (`America/Mexico_City`): future date → 409 `future_movement_date`. `affectsCashShift=true` links the open shift (none → 404 `open_shift_not_found`) and requires today's date (else 409 `past_date_cannot_affect_shift`); `false` stores `shiftId=null`. On update these two checks run only when the flag turns `true` or the date changes, so a shift that spans midnight stays editable.
+- **`DELETE /movements/{id}`** (204) — soft delete (`active=false`), idempotent. Inactive rows are never listed and `PUT` on one → 404 `financial_movement_not_found`.
+- **Closed shifts are frozen:** `PUT`/`DELETE` of a movement whose shift is `CLOSED` → 409 `shift_already_closed`. Responses carry `editable=false` for them (the list reads the open shift once, no N+1).
+- **Close race (mandatory):** `CashShiftService.closeShift` locks the shift row (`PESSIMISTIC_WRITE`) before summing, and every finance write touching a shift takes the same lock (order: movement, then shift). A new write path against a shift must do the same. `cash` and `finances` use each other's **repositories only**, never services (bean cycle).
+- **`GET /movements`** — `PageResponse`, filters `startDate`, `endDate` (on `movementDate`), `type`, `search` (`concept`/`notes`); fixed order `movementDate DESC, createdAt DESC` (client `sort` is ignored). Omitted dates use sentinel bounds, never a `NULL` bind.
+- **`GET /concepts`** — `List<String>`, top 50 concepts by use, grouped by `LOWER(concept)`, labelled with the most frequent spelling.
+- **`GET /summary?startDate&endDate`** — each omitted bound defaults to the first/last day of the current month; `startDate > endDate` → 409 `invalid_date_range`. `salesCollected` (Σ `amount_paid`, `COMPLETED`, via `findCompletedDailyTotals`) + `creditPaymentsCollected` = `totalOperatingIncome`; `operatingBalance` = income − restocks − expenses; `netBalance` adds capital injections. The three type totals are derived from the `byConcept` rows (`type`, `concept`, `totalAmount`, `count`), so they cannot disagree.
+- **Live-DB migration:** apply `src/main/resources/migrations/2026-12-26-financial-movements.sql` by hand (`scp` + `docker exec -i ventacore-db psql -U postgres -d grocerystore -v ON_ERROR_STOP=1 < 2026-12-26-financial-movements.sql`) **before merging to `master`** — `ddl-auto=validate` refuses to boot without the table. Idempotent + transactional. Verified on PostgreSQL 16: previous schema → migration ×2 → `validate` boots, table identical to a fresh `script.sql`.
 
 ### Audit Module
 

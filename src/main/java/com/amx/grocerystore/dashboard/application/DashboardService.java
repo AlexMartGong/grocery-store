@@ -34,7 +34,7 @@ import java.util.stream.Collectors;
 public class DashboardService {
 
     /** Business-day boundary of every store; SaleRepository.findCompletedDailyTotals hardcodes the same zone. */
-    private static final ZoneId STORE_ZONE = ZoneId.of("America/Mexico_City");
+    public static final ZoneId STORE_ZONE = ZoneId.of("America/Mexico_City");
     private static final BigDecimal ZERO = BigDecimal.ZERO.setScale(2);
 
     private final SalesTodayViewRepository salesTodayViewRepository;

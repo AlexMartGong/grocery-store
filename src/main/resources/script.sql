@@ -693,3 +693,34 @@ CREATE TABLE audit_logs
 
 -- Store-scoped, newest-first audit history scans.
 CREATE INDEX idx_audit_logs_store_date ON audit_logs (store_id, created_at DESC);
+
+
+-- =====================================================================
+-- MODULE 6: FINANCES
+-- =====================================================================
+-- Restocks, expenses and capital injections. shift_id is set only when the
+-- money moved through the open cash drawer. Soft delete via active.
+-- Live DBs: migrations/2026-12-26-financial-movements.sql.
+CREATE TABLE financial_movements
+(
+    id                 UUID PRIMARY KEY        DEFAULT gen_random_uuid(),
+    store_id           UUID           NOT NULL REFERENCES stores (id) ON DELETE RESTRICT,
+    user_id            UUID           NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+    shift_id           UUID                    REFERENCES cash_register_shifts (id) ON DELETE SET NULL,
+    type               VARCHAR(20)    NOT NULL
+        CHECK (type IN ('RESTOCK', 'EXPENSE', 'CAPITAL_INJECTION')),
+    concept            VARCHAR(120)   NOT NULL,
+    amount             NUMERIC(10, 2) NOT NULL CHECK (amount > 0),
+    movement_date      DATE           NOT NULL,
+    affects_cash_shift BOOLEAN        NOT NULL DEFAULT TRUE,
+    notes              TEXT,
+    active             BOOLEAN        NOT NULL DEFAULT TRUE,
+    created_at         TIMESTAMPTZ    NOT NULL DEFAULT NOW()
+);
+
+-- Store-scoped period listings and summaries.
+CREATE INDEX idx_fin_movements_store_date ON financial_movements (store_id, movement_date DESC, created_at DESC);
+-- Shift-close sums.
+CREATE INDEX idx_fin_movements_shift ON financial_movements (shift_id) WHERE shift_id IS NOT NULL AND active = TRUE;
+-- Concept grouping and autocomplete.
+CREATE INDEX idx_fin_movements_concept ON financial_movements (store_id, LOWER(concept)) WHERE active = TRUE;

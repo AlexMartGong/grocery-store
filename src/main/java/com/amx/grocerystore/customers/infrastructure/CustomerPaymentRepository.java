@@ -17,4 +17,15 @@ public interface CustomerPaymentRepository extends JpaRepository<CustomerPayment
               AND p.createdAt >= :openedAt
             """)
     BigDecimal sumPaymentsSince(@Param("storeId") UUID storeId, @Param("openedAt") OffsetDateTime openedAt);
+
+    /** Half-open {@code [from, to)}. */
+    @Query("""
+            SELECT COALESCE(SUM(p.amount), 0) FROM CustomerPayment p
+            WHERE p.storeId = :storeId
+              AND p.createdAt >= :from
+              AND p.createdAt < :to
+            """)
+    BigDecimal sumPaymentsBetween(@Param("storeId") UUID storeId,
+                                  @Param("from") OffsetDateTime from,
+                                  @Param("to") OffsetDateTime to);
 }

@@ -11,6 +11,8 @@ import com.amx.grocerystore.core.security.SecurityUtils;
 import com.amx.grocerystore.core.web.exception.InvalidResourceStateException;
 import com.amx.grocerystore.core.web.exception.NotFoundException;
 import com.amx.grocerystore.customers.infrastructure.CustomerPaymentRepository;
+import com.amx.grocerystore.finances.domain.FinancialMovementType;
+import com.amx.grocerystore.finances.infrastructure.FinancialMovementRepository;
 import com.amx.grocerystore.sales.infrastructure.SaleRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.ApplicationEventPublisher;
@@ -22,6 +24,8 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.OffsetDateTime;
+import java.util.EnumSet;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -31,6 +35,7 @@ public class CashShiftService {
     private final CashRegisterShiftRepository shiftRepository;
     private final SaleRepository saleRepository;
     private final CustomerPaymentRepository customerPaymentRepository;
+    private final FinancialMovementRepository financialMovementRepository;
     private final ApplicationEventPublisher eventPublisher;
 
     @Transactional
@@ -67,7 +72,8 @@ public class CashShiftService {
     @Transactional(readOnly = true)
     public CashShiftResponse previewCurrentShift() {
         CashRegisterShift shift = loadOpenShift(SecurityUtils.currentStoreId());
-        BigDecimal expected = computeExpectedBalance(shift);
+        CashFlows flows = cashFlows(shift);
+        BigDecimal expected = computeExpectedBalance(shift, flows);
 
         return new CashShiftResponse(
                 shift.getId(), shift.getStoreId(), shift.getUserId(),
@@ -76,14 +82,19 @@ public class CashShiftService {
                 expected,
                 null,
                 null,
-                shift.getNotes()
+                shift.getNotes(),
+                flows.inflows(),
+                flows.outflows()
         );
     }
 
     @Transactional
     public CashShiftResponse closeShift(CloseShiftRequest request) {
-        CashRegisterShift shift = loadOpenShift(SecurityUtils.currentStoreId());
-        BigDecimal expected = computeExpectedBalance(shift);
+        // Locked before summing, so no financial movement can join the shift after it was counted.
+        CashRegisterShift shift = shiftRepository.findLockedOpenShift(SecurityUtils.currentStoreId())
+                .orElseThrow(NotFoundException::openShift);
+        CashFlows flows = cashFlows(shift);
+        BigDecimal expected = computeExpectedBalance(shift, flows);
         BigDecimal real = request.realBalance().setScale(2, RoundingMode.HALF_UP);
 
         shift.setExpectedBalance(expected);
@@ -93,7 +104,8 @@ public class CashShiftService {
         shift.setClosedAt(OffsetDateTime.now());
         shift.setNotes(request.notes());
 
-        CashShiftResponse response = CashShiftResponse.from(shiftRepository.save(shift));
+        CashShiftResponse response = CashShiftResponse.from(shiftRepository.save(shift))
+                .withCashFlows(flows.inflows(), flows.outflows());
         eventPublisher.publishEvent(new ShiftClosedEvent(response.storeId(), response));
         return response;
     }
@@ -103,7 +115,18 @@ public class CashShiftService {
                 .orElseThrow(NotFoundException::openShift);
     }
 
-    private BigDecimal computeExpectedBalance(CashRegisterShift shift) {
+    private CashFlows cashFlows(CashRegisterShift shift) {
+        return new CashFlows(
+                sumMovements(shift, EnumSet.of(FinancialMovementType.CAPITAL_INJECTION)),
+                sumMovements(shift, EnumSet.of(FinancialMovementType.RESTOCK, FinancialMovementType.EXPENSE)));
+    }
+
+    private BigDecimal sumMovements(CashRegisterShift shift, Set<FinancialMovementType> types) {
+        return financialMovementRepository.sumByShiftAndTypes(shift.getId(), types)
+                .setScale(2, RoundingMode.HALF_UP);
+    }
+
+    private BigDecimal computeExpectedBalance(CashRegisterShift shift, CashFlows flows) {
         UUID storeId = shift.getStoreId();
         OffsetDateTime openedAt = shift.getOpenedAt();
         BigDecimal cashSales = saleRepository.sumCashInflow(storeId, openedAt);
@@ -111,6 +134,11 @@ public class CashShiftService {
         return shift.getOpeningBalance()
                 .add(cashSales)
                 .add(cashPayments)
+                .add(flows.inflows())
+                .subtract(flows.outflows())
                 .setScale(2, RoundingMode.HALF_UP);
+    }
+
+    private record CashFlows(BigDecimal inflows, BigDecimal outflows) {
     }
 }
