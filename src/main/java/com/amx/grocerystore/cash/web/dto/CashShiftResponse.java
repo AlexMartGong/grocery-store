@@ -19,7 +19,10 @@ public record CashShiftResponse(
         @JsonProperty("expected_balance") BigDecimal expectedBalance,
         @JsonProperty("real_balance") BigDecimal realBalance,
         BigDecimal difference,
-        String notes
+        String notes,
+        // Cash-drawer financial movements; only filled by preview and close.
+        @JsonProperty("cash_inflows") BigDecimal cashInflows,
+        @JsonProperty("cash_outflows") BigDecimal cashOutflows
 ) {
     public static CashShiftResponse from(CashRegisterShift s) {
         return new CashShiftResponse(
@@ -33,7 +36,14 @@ public record CashShiftResponse(
                 s.getExpectedBalance(),
                 s.getRealBalance(),
                 s.getDifference(),
-                s.getNotes()
+                s.getNotes(),
+                null,
+                null
         );
+    }
+
+    public CashShiftResponse withCashFlows(BigDecimal inflows, BigDecimal outflows) {
+        return new CashShiftResponse(id, storeId, userId, status, openedAt, closedAt, openingBalance,
+                expectedBalance, realBalance, difference, notes, inflows, outflows);
     }
 }

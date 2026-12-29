@@ -34,6 +34,10 @@ public class NotFoundException extends RuntimeException {
         return new NotFoundException("customer_not_found", "Customer not found: " + id);
     }
 
+    public static NotFoundException financialMovement(UUID id) {
+        return new NotFoundException("financial_movement_not_found", "Financial movement not found: " + id);
+    }
+
     public static NotFoundException openShift() {
         return new NotFoundException("open_shift_not_found", "No open cash register shift for current store.");
     }

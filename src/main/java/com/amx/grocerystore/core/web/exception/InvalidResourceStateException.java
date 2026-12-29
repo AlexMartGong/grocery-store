@@ -57,6 +57,26 @@ public class InvalidResourceStateException extends RuntimeException {
                 "No open cash register shift for this store.");
     }
 
+    public static InvalidResourceStateException futureMovementDate() {
+        return new InvalidResourceStateException("future_movement_date",
+                "The movement date cannot be in the future.");
+    }
+
+    public static InvalidResourceStateException pastDateCannotAffectShift() {
+        return new InvalidResourceStateException("past_date_cannot_affect_shift",
+                "A movement dated before today cannot affect the current cash shift.");
+    }
+
+    public static InvalidResourceStateException shiftAlreadyClosed() {
+        return new InvalidResourceStateException("shift_already_closed",
+                "The cash shift of this movement is already closed.");
+    }
+
+    public static InvalidResourceStateException invalidDateRange() {
+        return new InvalidResourceStateException("invalid_date_range",
+                "startDate must not be after endDate.");
+    }
+
     public static InvalidResourceStateException saleAlreadyCanceled() {
         return new InvalidResourceStateException("sale_already_canceled",
                 "Sale is already canceled.");
